@@ -1192,7 +1192,8 @@ class JSONFileWriter:
         if not isinstance(tick_data, dict) or "instrument_token" not in tick_data:
             self.logger.error("Cannot enqueue invalid tick data")
             return False
-        if not self._started or not self.process:
+        is_trading_time = PKDateUtilities.isTradingTime()
+        if not self._started or not self.process and is_trading_time:
             raise RuntimeError("JSON writer must be running before ticks can be enqueued")
         if not self.process.is_alive():
             self.logger.error("JSON writer process exited; restarting before enqueue")
@@ -1201,14 +1202,15 @@ class JSONFileWriter:
             self.start(kite_instruments=self.kite_instruments)
 
         while not self.stop_event.is_set():
-            if not self.process.is_alive():
+            if not self.process.is_alive() and is_trading_time:
                 raise RuntimeError("JSON writer process exited before accepting a tick")
             try:
                 self.data_queue.put(tick_data, timeout=1)
                 return True
             except Full:
                 continue
-        raise RuntimeError("JSON writer stopped before accepting a tick")
+        if is_trading_time:
+            raise RuntimeError("JSON writer stopped before accepting a tick")
 
     def stop(self):
         """Stop the JSON writer"""
@@ -1812,7 +1814,8 @@ class KiteTokenWatcher:
                         except Full:
                             self.logger.warning("⚠️ DB queue full; tick not persisted to DB")
                 except Exception as e:
-                    self.logger.error(f"🛑 🛑 🛑 🛑 Tick sink error: {e}")
+                    if PKDateUtilities.isTradingTime():
+                        self.logger.error(f"🛑 🛑 🛑 🛑 Tick sink error: {e}")
             finally:
                 sink_queue.task_done()
 
