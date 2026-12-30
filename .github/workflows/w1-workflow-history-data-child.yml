@@ -220,9 +220,26 @@ jobs:
             from PKDevTools.classes.PKDateUtilities import PKDateUtilities
             from PKDevTools.classes import Archiver
             
-            # Method 1: Try to get cache file name from Archiver
-            print('Checking for cache file from Archiver...', file=sys.stderr)
+            # Method 0: Read lightweight plaintext data_manifest.json (works with encrypted .pkl.enc)
+            print('Checking data_manifest.json...', file=sys.stderr)
             try:
+                manifest_url = 'https://raw.githubusercontent.com/pkjmesra/PKScreener/actions-data-download/actions-data-download/data_manifest.json'
+                mr = requests.get(manifest_url, timeout=30)
+                if mr.status_code == 200:
+                    manifest = mr.json()
+                    if manifest.get('latest_date'):
+                        LATEST_DATE = datetime.strptime(manifest['latest_date'], '%Y-%m-%d').date()
+                        LATEST_FILE = manifest_url
+                        print(f'✅ Found data_manifest.json latest_date={LATEST_DATE}', file=sys.stderr)
+            except Exception as e:
+                print(f'Manifest check failed: {e}', file=sys.stderr)
+            
+            # Method 1: Try to get cache file name from Archiver (legacy plaintext fallback)
+            if LATEST_FILE is None:
+                print('Checking for cache file from Archiver...', file=sys.stderr)
+            try:
+                if LATEST_FILE is not None:
+                    raise StopIteration()
                 cache_exists, cache_file_name = Archiver.afterMarketStockDataExists()
                 if cache_file_name:
                     url = f'https://raw.githubusercontent.com/pkjmesra/PKScreener/actions-data-download/actions-data-download/{cache_file_name}'
@@ -241,6 +258,8 @@ jobs:
                                     LATEST_DATE = None
                     except Exception as e:
                         print(f'Error loading Archiver cache file: {e}', file=sys.stderr)
+            except StopIteration:
+                pass
             except Exception as e:
                 print(f'Archiver method failed: {e}', file=sys.stderr)
             
@@ -383,6 +402,9 @@ jobs:
       # If it does, download and use it. Otherwise, run pkkite.py to fetch historical data.
       # Uses the calculated offset to determine how many days to fetch only as a fallback.
       id: run_historical
+      env:
+        TDU: ${{ secrets.TDU }}
+        TAT: ${{ secrets.TAT }}
       run: |
         cd pkbrokers/kite/examples/
         mkdir -p results/Data
@@ -409,23 +431,28 @@ jobs:
 
         # Construct the expected filename and URL
         DATED_INSTRUMENTS_ZIP="instrument_history_${{ inputs.period }}_${TARGET_DATE}.db.zip"
+        DATED_INSTRUMENTS_ENC="${DATED_INSTRUMENTS_ZIP}.enc"
         # Use the correct base URL for your raw files
         BASE_RAW_URL="https://raw.githubusercontent.com/pkjmesra/PKScreener/refs/heads/actions-data-download/actions-data-download/"
-        FILE_URL="${BASE_RAW_URL}${DATED_INSTRUMENTS_ZIP}"
+        FILE_URL="${BASE_RAW_URL}${DATED_INSTRUMENTS_ENC}"
 
-        echo "Checking for existing instrument history zip: $FILE_URL"
+        echo "Checking for existing encrypted instrument history zip: $FILE_URL"
 
         # Use curl with --head to check if the file exists without downloading it fully
         HTTP_STATUS=$(curl -s --head -w "%{http_code}" "$FILE_URL" -o /dev/null)
 
         if [ "$HTTP_STATUS" == "200" ]; then
-            echo "✅ Found existing instrument history zip for today. Downloading and extracting..."
+            echo "✅ Found existing encrypted instrument history zip for today. Downloading and decrypting..."
             
-            # Download the zip file
-            curl -L -o "$DATED_INSTRUMENTS_ZIP" "$FILE_URL"
+            # Download and decrypt the zip file
+            curl -L -o "$DATED_INSTRUMENTS_ENC" "$FILE_URL"
+            python3 "$GITHUB_WORKSPACE/pkbrokers/scripts/encrypt_market_data.py" \
+              --mode decrypt-db --src "$DATED_INSTRUMENTS_ENC" --dst "$DATED_INSTRUMENTS_ZIP" \
+              --target-date "$TARGET_DATE" --period "${{ inputs.period }}" || rm -f "$DATED_INSTRUMENTS_ZIP"
+            rm -f "$DATED_INSTRUMENTS_ENC"
             
             # Check zip file size
-            ZIP_SIZE=$(stat -c%s "$DATED_INSTRUMENTS_ZIP" 2>/dev/null || stat -f%z "$DATED_INSTRUMENTS_ZIP")
+            ZIP_SIZE=$([ -f "$DATED_INSTRUMENTS_ZIP" ] && (stat -c%s "$DATED_INSTRUMENTS_ZIP" 2>/dev/null || stat -f%z "$DATED_INSTRUMENTS_ZIP") || echo 0)
             MIN_ZIP_SIZE=10000000  # 10 MB minimum for instrument_history.db.zip
             
             if [ "$ZIP_SIZE" -lt "$MIN_ZIP_SIZE" ]; then
@@ -582,6 +609,8 @@ jobs:
       env:
         CI_PAT: ${{ secrets.CI_PAT }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TDU: ${{ secrets.TDU }}
+        TAT: ${{ secrets.TAT }}
       run: |
         cd pkbrokers/kite/examples/
         
@@ -681,12 +710,22 @@ jobs:
         
         echo "✅ Created valid zipped instrument_history.db: $DATED_INSTRUMENTS_ZIP ($(($ZIP_SIZE/1024/1024)) MB)"
         
-        # Remove the uncompressed file (keep only zip)
-        rm -f "actions-data-download/$DATED_INSTRUMENTS_FILE"
+        # Encrypt the zip before committing so raw SQLite OHLCV is never exposed on the public branch
+        DATED_INSTRUMENTS_ENC="${DATED_INSTRUMENTS_ZIP}.enc"
+        python3 "$GITHUB_WORKSPACE/pkbrokers/scripts/encrypt_market_data.py" \
+          --mode encrypt-db \
+          --src "actions-data-download/$DATED_INSTRUMENTS_ZIP" \
+          --dst "actions-data-download/$DATED_INSTRUMENTS_ENC" \
+          --target-date "$TARGET_DATE" \
+          --period "${{ inputs.period }}"
         
-        # Delete any older instrument_history_*.db.zip files (except the current one)
-        echo "Removing older instrument_history_*.db.zip files..."
-        OLD_FILES=$(ls actions-data-download/instrument_history_${{ inputs.period }}_*.db.zip 2>/dev/null | grep -v "$DATED_INSTRUMENTS_ZIP" || true)
+        # Remove uncompressed DB and plaintext zip (keep only encrypted .db.zip.enc)
+        rm -f "actions-data-download/$DATED_INSTRUMENTS_FILE" "actions-data-download/$DATED_INSTRUMENTS_ZIP"
+
+        
+        # Delete any older instrument_history_*.db.zip / .db.zip.enc files (except the current .enc)
+        echo "Removing older instrument_history_*.db.zip* files..."
+        OLD_FILES=$(ls actions-data-download/instrument_history_${{ inputs.period }}_*.db.zip* 2>/dev/null | grep -v "$DATED_INSTRUMENTS_ENC" || true)
         if [ -n "$OLD_FILES" ]; then
           echo "Found old instrument_history files to remove:"
           echo "$OLD_FILES"
@@ -707,12 +746,12 @@ jobs:
         git diff --staged --name-status
         
         if ! git diff --staged --quiet; then
-          git commit -m "Update instrument_history.db to $DATED_INSTRUMENTS_ZIP ($(($ZIP_SIZE/1024/1024)) MB) and cleanup old versions [skip ci]"
+          git commit -m "Update encrypted instrument_history.db to $DATED_INSTRUMENTS_ENC ($(($ZIP_SIZE/1024/1024)) MB) and cleanup old versions [skip ci]"
           
           # Retry push with rebase if needed
           for i in 1 2 3; do
             if git push; then
-              echo "✅ Successfully committed $DATED_INSTRUMENTS_ZIP to PKScreener actions-data-download"
+              echo "✅ Successfully committed $DATED_INSTRUMENTS_ENC to PKScreener actions-data-download"
               break
             else
               echo "Push failed, attempt $i, pulling and retrying..."
@@ -1062,9 +1101,13 @@ jobs:
         # Remove remote DB zip from actions-data-download branch
         git clone --single-branch --branch actions-data-download https://x-access-token:$CI_PAT@github.com/pkjmesra/PKScreener.git pkscreener-data
         cd pkscreener-data
-        DATED_ZIP="instrument_history_day_${TARGET_DATE}.db.zip"
-        if [ -f "actions-data-download/$DATED_ZIP" ]; then
-            git rm "actions-data-download/$DATED_ZIP"
+        DATED_ENC="${DATED_ZIP}.enc"
+        for stale_file in "$DATED_ENC" "$DATED_ZIP"; do
+            if [ -f "actions-data-download/$stale_file" ]; then
+                git rm "actions-data-download/$stale_file"
+            fi
+        done
+        if ! git diff --staged --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email "actions@github.com"
             git commit -m "Remove stale DB zip for $TARGET_DATE [skip ci]"
@@ -1113,6 +1156,8 @@ jobs:
       env:
         CI_PAT: ${{ secrets.CI_PAT }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TDU: ${{ secrets.TDU }}
+        TAT: ${{ secrets.TAT }}
       run: |
         # Store the original working directory
         ORIGINAL_DIR=$(pwd)
@@ -1215,37 +1260,27 @@ jobs:
         FILES_COPIED=0
         COMMIT_NEEDED=false
         
-        # Function to validate and copy pkl file
-        validate_and_copy() {
-            local src_file=$1
-            local dst_name=$2
-            
-            if [ -f "$src_file" ]; then
-                local file_size=$(stat -c%s "$src_file" 2>/dev/null || stat -f%z "$src_file")
-                if [ "$file_size" -gt "$MIN_SIZE" ]; then
-                    echo "✅ Found valid $PERIOD pkl: $src_file ($(($file_size/1024/1024)) MB)"
-                    cp "$src_file" "actions-data-download/$dst_name"
-                    FILES_COPIED=$((FILES_COPIED + 1))
-                    COMMIT_NEEDED=true
-                    return 0
-                else
-                    echo "⚠️ File too small (needs >$(($MIN_SIZE/1024/1024)) MB): $src_file ($(($file_size/1024/1024)) MB)"
-                    return 1
-                fi
-            fi
-            return 1
-        }
-        
         if [ "$PERIOD" = "day" ]; then
-            # For day period, look for both daily and intraday pkl files
-            # First, try to find daily pkl
+            # For day period, validate size, then split into Base (T-1) + Delta (T) and encrypt
             DAILY_FOUND=false
             
             for PKL_FILE in "$RESULTS_DATA_DIR"/stock_data_*.pkl "$RESULTS_DATA_DIR"/daily_candles.pkl; do
-                if validate_and_copy "$PKL_FILE" "$TARGET_FILE"; then
-                    validate_and_copy "$PKL_FILE" "$GENERIC_FILE"
-                    DAILY_FOUND=true
-                    break
+                if [ -f "$PKL_FILE" ]; then
+                    file_size=$(stat -c%s "$PKL_FILE" 2>/dev/null || stat -f%z "$PKL_FILE")
+                    if [ "$file_size" -gt "$MIN_SIZE" ]; then
+                        echo "✅ Found valid day pkl: $PKL_FILE ($(($file_size/1024/1024)) MB) — splitting & encrypting"
+                        python3 "$GITHUB_WORKSPACE/pkbrokers/scripts/encrypt_market_data.py" \
+                          --mode pkl-day \
+                          --src "$PKL_FILE" \
+                          --out-dir "actions-data-download" \
+                          --target-date "$TARGET_DATE"
+                        FILES_COPIED=$((FILES_COPIED + 4))
+                        COMMIT_NEEDED=true
+                        DAILY_FOUND=true
+                        break
+                    else
+                        echo "⚠️ File too small (needs >$(($MIN_SIZE/1024/1024)) MB): $PKL_FILE ($(($file_size/1024/1024)) MB)"
+                    fi
                 fi
             done
             
@@ -1305,9 +1340,15 @@ jobs:
             sys.exit(1)
         print(f'✅ OK: {n} instruments, max rows={max_rows}')
         "; then
-                            echo "✅ Found valid $PERIOD pkl: $PKL_FILE ($(($file_size/1024/1024)) MB)"
-                            cp "$PKL_FILE" "actions-data-download/$TARGET_FILE"
-                            cp "$PKL_FILE" "actions-data-download/$GENERIC_FILE"
+                            echo "✅ Found valid $PERIOD pkl: $PKL_FILE ($(($file_size/1024/1024)) MB) — encrypting with Paid DEK"
+                            python3 "$GITHUB_WORKSPACE/pkbrokers/scripts/encrypt_market_data.py" \
+                              --mode pkl-intraday \
+                              --src "$PKL_FILE" \
+                              --out-dir "actions-data-download" \
+                              --target-file "$TARGET_FILE" \
+                              --generic-file "$GENERIC_FILE" \
+                              --target-date "$TARGET_DATE" \
+                              --period "$PERIOD"
                             FILES_COPIED=$((FILES_COPIED + 1))
                             COMMIT_NEEDED=true
                             break
@@ -1339,8 +1380,8 @@ jobs:
         # Remove any .db files that may have been accidentally copied (too large for GitHub)
         rm -f actions-data-download/*.db 2>/dev/null || true
         
-        # Only add pkl and json files (no .db files - they exceed GitHub's 100MB limit)
-        git add -f actions-data-download/*.pkl 2>/dev/null || true
+        # Only add encrypted .pkl.enc and manifest .json files (never plaintext .pkl or .db)
+        git add -f actions-data-download/*.pkl.enc 2>/dev/null || true
         git add -f actions-data-download/*.json 2>/dev/null || true
         
         # Show what's staged
@@ -1348,12 +1389,21 @@ jobs:
         git diff --staged --name-only
         
         if ! git diff --staged --quiet; then
-          git commit -m "Update $TARGET_FILE from history download - $TARGET_DATE [period: $PERIOD]"
+          git commit -m "Update encrypted ${TARGET_FILE}.enc from history download - $TARGET_DATE [period: $PERIOD]"
           
           # Retry push with rebase if needed
           for i in 1 2 3; do
             if git push; then
-              echo "✅ Successfully committed updated pkl files to PKScreener actions-data-download"
+              echo "✅ Successfully committed encrypted pkl files to PKScreener actions-data-download"
+              # Immediately refresh user PDFs in PKScreener with today's new DEKs
+              if [ "$PERIOD" = "day" ]; then
+                echo "Triggering PKScreener w18-workflow-sub-data.yml to distribute new daily DEKs..."
+                curl -sS -X POST \
+                  -H "Authorization: token $CI_PAT" \
+                  -H "Accept: application/vnd.github.v3+json" \
+                  "https://api.github.com/repos/pkjmesra/PKScreener/actions/workflows/w18-workflow-sub-data.yml/dispatches" \
+                  -d '{"ref":"main"}' || echo "⚠️ Failed to dispatch w18 (hourly schedule will catch up)"
+              fi
               break
             else
               echo "Push failed, attempt $i, pulling and retrying..."
@@ -1561,7 +1611,7 @@ jobs:
 
     - name: Install dependencies for download script
       if: steps.check_weekend.outputs.is_weekend == 'true'
-      run: pip install requests PKDevTools
+      run: pip install requests PKDevTools libsql pandas
 
     - name: Create .env.dev file with secrets
       if: steps.check_weekend.outputs.is_weekend == 'true'
@@ -1684,6 +1734,8 @@ jobs:
       env:
         CI_PAT: ${{ secrets.CI_PAT }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TDU: ${{ secrets.TDU }}
+        TAT: ${{ secrets.TAT }}
       run: |
         # Determine target date using Archiver
         TARGET_INFO=$(python3 -c "
@@ -1715,21 +1767,58 @@ jobs:
         
         mkdir -p actions-data-download
         
-        # Copy both dated and generic pkl files if they exist and are valid
+        # Split and encrypt weekend scan PKL files (never commit plaintext .pkl)
         if [ -f "$RESULTS_DATA_DIR/$TARGET_FILE" ]; then
             FILE_SIZE=$(stat -c%s "$RESULTS_DATA_DIR/$TARGET_FILE" 2>/dev/null || stat -f%z "$RESULTS_DATA_DIR/$TARGET_FILE")
             if [ "$FILE_SIZE" -gt "$MIN_SIZE" ]; then
-                cp "$RESULTS_DATA_DIR/$TARGET_FILE" "actions-data-download/$TARGET_FILE"
-                cp "$RESULTS_DATA_DIR/$TARGET_FILE" "actions-data-download/$GENERIC_FILE"
+                SRC_PKL="$RESULTS_DATA_DIR/$TARGET_FILE" TARGET_DATE="$TARGET_DATE" python3 - << 'PYEOF'
+        import json, os, pickle
+        from datetime import datetime
+        from PKDevTools.classes.DBManager import DBManager
+        from PKDevTools.classes.PKDataCrypto import PKDataCrypto
+
+        src_pkl = os.environ["SRC_PKL"]
+        target_dmy = os.environ["TARGET_DATE"]
+        with open(src_pkl, "rb") as f:
+            stock_dict = pickle.load(f)
+        base_dict, delta_dict, latest_ymd = PKDataCrypto.splitBaseAndDelta(stock_dict)
+        key_ymd = latest_ymd or datetime.strptime(target_dmy, "%d%m%Y").strftime("%Y-%m-%d")
+        db = DBManager()
+        keys = db.getDataKeys(key_ymd)
+        if not keys:
+            base_k, paid_k = PKDataCrypto.generateDEK(), PKDataCrypto.generateDEK()
+            if not db.saveDataKeys(key_ymd, base_k, paid_k):
+                raise RuntimeError(f"Failed to save datakeys for {key_ymd}")
+            keys = {"date": key_ymd, "baseKey": base_k, "paidKey": paid_k}
+        base_blob = PKDataCrypto.encryptPickle(base_dict, keys["baseKey"], aad=f"{key_ymd}:base".encode())
+        delta_blob = PKDataCrypto.encryptPickle(delta_dict, keys["paidKey"], aad=f"{key_ymd}:delta".encode())
+        for fname, blob in [
+            (f"stock_data_base_{target_dmy}.pkl.enc", base_blob),
+            ("daily_candles_base.pkl.enc", base_blob),
+            (f"stock_data_delta_{target_dmy}.pkl.enc", delta_blob),
+            ("daily_candles_delta.pkl.enc", delta_blob),
+        ]:
+            with open(os.path.join("actions-data-download", fname), "wb") as out:
+                out.write(blob)
+        manifest = {
+            "version": 1, "latest_date": key_ymd, "target_date_dmy": target_dmy,
+            "base_file": f"stock_data_base_{target_dmy}.pkl.enc",
+            "delta_file": f"stock_data_delta_{target_dmy}.pkl.enc",
+            "generic_base_file": "daily_candles_base.pkl.enc",
+            "generic_delta_file": "daily_candles_delta.pkl.enc",
+        }
+        with open("actions-data-download/data_manifest.json", "w", encoding="utf-8") as mf:
+            json.dump(manifest, mf, indent=2, sort_keys=True)
+        PYEOF
                 
                 git config user.name "github-actions[bot]"
                 git config user.email "actions@github.com"
-                git add -f actions-data-download/*.pkl
+                git add -f actions-data-download/*.pkl.enc actions-data-download/data_manifest.json
                 
                 if ! git diff --staged --quiet; then
-                  git commit -m "Weekend scan update: $TARGET_FILE - $TARGET_DATE [skip ci]"
+                  git commit -m "Weekend scan encrypted update: ${TARGET_FILE}.enc - $TARGET_DATE [skip ci]"
                   git push
-                  echo "✅ Committed weekend scan PKL files"
+                  echo "✅ Committed encrypted weekend scan PKL files"
                 else
                   echo "No changes to PKL files after scan"
                 fi
