@@ -1611,7 +1611,9 @@ jobs:
 
     - name: Install dependencies for download script
       if: steps.check_weekend.outputs.is_weekend == 'true'
-      run: pip install requests PKDevTools libsql pandas
+      run: |
+        pip install requests PKDevTools pandas
+        pip install libsql || echo "libsql unavailable; DBManager will use sqlite3 fallback"
 
     - name: Create .env.dev file with secrets
       if: steps.check_weekend.outputs.is_weekend == 'true'
