@@ -46,6 +46,7 @@ LICENSE
 *.jpg
 *.pdf
 *.txt
+!requirements.txt
 *.whl
 kite/*.txt
 *.sh
