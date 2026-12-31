@@ -841,6 +841,26 @@ jobs:
         echo "Generated pkl files:"
         ls -la results/Data/*.pkl 2>/dev/null || echo "No pkl files found"
 
+    - name: Merge weekend Morningstar fundamentals into daily PKL
+      if: inputs.period == 'day'
+      continue-on-error: true
+      run: |
+        cd pkbrokers/kite/examples/
+        PKL_TARGETS=()
+        for f in results/Data/stock_data_*.pkl results/Data/daily_candles.pkl; do
+          if [ -f "$f" ]; then
+            PKL_TARGETS+=("$f")
+          fi
+        done
+        if [ "${#PKL_TARGETS[@]}" -eq 0 ]; then
+          echo "ℹ️ No daily PKL files found; skipping Morningstar merge."
+          exit 0
+        fi
+        python3 "$GITHUB_WORKSPACE/pkbrokers/scripts/morningstar_fundamentals.py" \
+          --merge \
+          --pkl "${PKL_TARGETS[@]}"
+
+
     # - name: Merge extra columns from previous day's PKL
     #   # Only for day period, and only if we have a valid PKL file to work with
     #   if: inputs.period == 'day'

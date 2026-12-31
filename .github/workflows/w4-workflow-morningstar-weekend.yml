@@ -1,0 +1,81 @@
+name: 4. Morningstar Weekend Fundamentals Collector
+
+on:
+  schedule:
+    # Run once every Sunday at 02:30 UTC (08:00 IST)
+    - cron: '30 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      max_symbols:
+        description: 'Limit number of symbols for test runs (0 = all NSE symbols)'
+        required: false
+        default: '0'
+        type: number
+      workers:
+        description: 'Concurrent Morningstar workers'
+        required: false
+        default: '4'
+        type: number
+
+jobs:
+  collect-morningstar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout PKBrokers code
+        uses: actions/checkout@v4
+        with:
+          repository: pkjmesra/PKBrokers
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install pandas requests beautifulsoup4 lxml pkdevtools pknsetools
+
+      - name: Collect Morningstar fundamentals (MF, FII, FairValue)
+        run: |
+          python3 pkbrokers/scripts/morningstar_fundamentals.py \
+            --collect \
+            --output morningstar_fundamentals.json \
+            --workers "${{ inputs.workers || 4 }}" \
+            --max-symbols "${{ inputs.max_symbols || 0 }}"
+
+      - name: Commit morningstar_fundamentals.json to PKScreener actions-data-download
+        env:
+          CI_PAT: ${{ secrets.CI_PAT }}
+        run: |
+          if [ ! -f "morningstar_fundamentals.json" ]; then
+            echo "⚠️ morningstar_fundamentals.json not produced; skipping commit."
+            exit 0
+          fi
+
+          git clone --single-branch --branch actions-data-download \
+            "https://x-access-token:${CI_PAT}@github.com/pkjmesra/PKScreener.git" pkscreener-data
+          mkdir -p pkscreener-data/actions-data-download
+          cp morningstar_fundamentals.json pkscreener-data/actions-data-download/morningstar_fundamentals.json
+
+          cd pkscreener-data
+          git config user.name "github-actions[bot]"
+          git config user.email "actions@github.com"
+          git add -f actions-data-download/morningstar_fundamentals.json
+
+          if ! git diff --staged --quiet; then
+            git commit -m "Update weekend Morningstar fundamentals (MF/FII/FairValue)"
+            for i in 1 2 3; do
+              if git push; then
+                echo "✅ Committed morningstar_fundamentals.json"
+                break
+              else
+                git pull --rebase origin actions-data-download || true
+                sleep 2
+              fi
+            done
+          else
+            echo "ℹ️ No changes in morningstar_fundamentals.json"
+          fi
